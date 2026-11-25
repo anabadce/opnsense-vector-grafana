@@ -1,9 +1,4 @@
 sources:
-  opnsense_udp:
-    type: syslog
-    address: 0.0.0.0:5140
-    mode: udp
-
   opnsense_tcp:
     type: syslog
     address: 0.0.0.0:5140
@@ -16,7 +11,6 @@ transforms:
   parse_syslog:
     type: remap
     inputs:
-      - opnsense_udp
       - opnsense_tcp
     source: |
       .structured = parse_syslog!(.message)
@@ -32,19 +26,19 @@ transforms:
       - parse_syslog
     source: |
       # Normalize base fields from syslog
-      .host = string!(.hostname) ?? "opnsense"
-      .app = string!(.appname) ?? "unknown"
-      .level = string!(.severity) ?? "info"
+      .host = to_string(.hostname) ?? "opnsense"
+      .app = to_string(.appname) ?? "unknown"
+      .level = to_string(.severity) ?? "info"
 
-      # Store raw message
-      .raw_message = .message
+      # Store raw message and convert to string locally (infallible)
+      msg = to_string(.message) ?? ""
+      .raw_message = msg
 
       # =============================================
       # PARSE: filterlog (firewall logs - comma-separated)
-      # Format: rule_id,,,rule_uuid,interface,reason,action,direction,ip_version,protocol_id,protocol,src_ip,dst_ip,src_port,dst_port,data_length
       # =============================================
-      if .app == "filterlog" && is_string(.message) {
-        .fw_fields = split(.message, ",")
+      if .app == "filterlog" {
+        .fw_fields = split(msg, ",")
         .fw_count = length(.fw_fields)
 
         if .fw_count >= 16 {
@@ -63,9 +57,10 @@ transforms:
           .dst_port = .fw_fields[14]
           .data_length = .fw_fields[15]
 
-          # Clean up data_length (remove "datalength=" prefix if present)
-          if starts_with(string!(.data_length), "datalength=") {
-            .data_length = replace(string!(.data_length), "datalength=", "")
+          # Clean up data_length
+          dl = to_string(.data_length)
+          if starts_with(dl, "datalength=") {
+            .data_length = replace(dl, "datalength=", "")
           }
         }
         del(.fw_fields)
@@ -74,77 +69,42 @@ transforms:
       }
 
       # =============================================
-      # PARSE: dnsmasq - DNS queries
-      # Format: query[A] domain.com from 192.168.1.100
+      # PARSE: dnsmasq - DNS queries and blocks
       # =============================================
-      if .app == "dnsmasq" && is_string(.message) {
-        # query[A] domain.com from 192.168.1.100
-        if starts_with(.message, "query[") {
-          .dns_parts = split(.message, " ")
-          .query_type = replace(.dns_parts[0], "query[", "")
+      if .app == "dnsmasq" {
+        if starts_with(msg, "query[") {
+          .dns_parts = split(msg, " ")
+          .query_type = replace!(.dns_parts[0], "query[", "")
           .query_type = replace(.query_type, "]", "")
           .domain = .dns_parts[1]
           .client_ip = .dns_parts[3]
           del(.dns_parts)
         }
-        # /etc/hosts or DHCP configured address 0.0.0.0 for domain.com
-        else if contains(.message, "address 0.0.0.0 for") {
-          .domain = replace(.message, "/etc/hosts or DHCP configured address 0.0.0.0 for ", "")
+        if contains(msg, "address 0.0.0.0 for") {
+          .domain = replace(msg, "/etc/hosts or DHCP configured address 0.0.0.0 for ", "")
           .action = "blocked"
         }
         del(.message)
       }
 
       # =============================================
-      # PARSE: dnsmasq-dhcp (IPv6 router advertisements)
-      # Format: RTR-ADVERT(igc0) 2406:6d00:ab78:5d00::
+      # PARSE: unbound - DNS queries
+      # Format: [thread:module] info: client_ip domain. record_type class
       # =============================================
-      if .app == "dnsmasq-dhcp" && is_string(.message) {
-        .rtr_match = match(.message, r'RTR-ADVERT\(([^)]+)\)\s+(.+)')
-        if .rtr_match != null {
-          .interface = .rtr_match[1]
-          .ipv6_prefix = .rtr_match[2]
-        }
-        del(.rtr_match)
-        del(.message)
-      }
+      if .app == "unbound" {
+        r = match(
+          msg,
+          r'^\[(?P<thread_id>\d+):(?P<module_id>\d+)\]\s+(?P<u_level>\w+):\s+(?P<client_ip>\S+)\s+(?P<domain>\S+)\s+(?P<record_type>\S+)\s+(?P<dns_class>\S+)$'
+        )
 
-      # =============================================
-      # PARSE: radvd (IPv6 router advertisement daemon)
-      # Format: our AdvCurHopLimit on igc0 doesn't agree with fe80::...
-      # =============================================
-      if .app == "radvd" && is_string(.message) {
-        .radvd_match = match(.message, r'our AdvCurHopLimit on ([^ ]+) doesn.* with ([a-f0-9:]+)')
-        if .radvd_match != null {
-          .interface = .radvd_match[1]
-          .ipv6_address = .radvd_match[2]
-          .issue = "AdvCurHopLimit mismatch"
+        if exists(r.domain) {
+          .thread_id = r.thread_id
+          .module_id = r.module_id
+          .client_ip = r.client_ip
+          .domain = r.domain
+          .record_type = r.record_type
+          .dns_class = r.dns_class
         }
-        del(.radvd_match)
-        del(.message)
-      }
-
-      # =============================================
-      # PARSE: configd.py (OPNsense configuration actions)
-      # Format: action allowed dnsmasq.list.dhcp_options for user root
-      # =============================================
-      if .app == "configd.py" && is_string(.message) {
-        .cfg_parts = split(.message, " ")
-        if length(.cfg_parts) >= 6 {
-          .config_action = .cfg_parts[1]
-          .config_resource = .cfg_parts[2]
-          .config_user = .cfg_parts[5]
-        }
-        del(.cfg_parts)
-        del(.message)
-      }
-
-      # =============================================
-      # PARSE: syslog-ng and others (simple text)
-      # =============================================
-      if is_string(.message) {
-        .log_message = .message
-        del(.message)
       }
 
   # =============================================
@@ -155,22 +115,13 @@ transforms:
     inputs:
       - parse_opnsense
     source: |
-      # Ensure all fields are properly typed
-      .host = string!(.host)
-      .app = string!(.app)
-      .level = string!(.level)
-
-      # Add type identifier for each log category
+      # All base fields are already strings from the fallback assignments
       if .app == "filterlog" {
         .log_type = "firewall"
       } else if .app == "dnsmasq" {
-        .log_type = if .action == "blocked" { "dns_blocked" } else { "dns_query" }
-      } else if .app == "dnsmasq-dhcp" {
-        .log_type = "dhcp"
-      } else if .app == "radvd" {
-        .log_type = "ipv6"
-      } else if .app == "configd.py" {
-        .log_type = "config"
+        .log_type = if exists(.action) && .action == "blocked" { "dns_blocked" } else { "dns_query" }
+      } else if .app == "unbound" {
+        .log_type = if exists(.domain) { "dns_query" } else { "unbound_raw" }
       } else {
         .log_type = "system"
       }
