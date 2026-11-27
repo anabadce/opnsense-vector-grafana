@@ -49,16 +49,37 @@ transforms:
           .action = .fw_fields[6]
           .direction = .fw_fields[7]
           .ip_version = .fw_fields[8]
-          .protocol_id = .fw_fields[9]
-          .protocol = .fw_fields[10]
-          .src_ip = .fw_fields[11]
-          .dst_ip = .fw_fields[12]
-          .src_port = .fw_fields[13]
-          .dst_port = .fw_fields[14]
-          .data_length = .fw_fields[15]
+          .tos = .fw_fields[9]
+          .ttl = .fw_fields[11]
 
-          # Clean up data_length
-          dl = to_string(.data_length)
+          # IPv4 carries id/frag_offset/frag_flags before the protocol; IPv6 doesn't
+          if .ip_version == "4" {
+            .packet_id = .fw_fields[12]
+            .frag_flags = .fw_fields[14]
+            .protocol_id = .fw_fields[15]
+            .protocol = .fw_fields[16]
+            .data_length = .fw_fields[17]
+            .src_ip = .fw_fields[18]
+            .dst_ip = .fw_fields[19]
+            if .protocol == "tcp" || .protocol == "udp" {
+              .src_port = .fw_fields[20]
+              .dst_port = .fw_fields[21]
+            }
+          } else {
+            .protocol = .fw_fields[12]
+            .protocol_id = .fw_fields[13]
+            .data_length = .fw_fields[14]
+            .src_ip = .fw_fields[15]
+            .dst_ip = .fw_fields[16]
+            if .protocol == "tcp" || .protocol == "udp" {
+              .src_port = .fw_fields[17]
+              .dst_port = .fw_fields[18]
+            }
+          }
+
+          # Strip datalength= prefix if present
+          dl = .data_length
+          dl = string!(dl)
           if starts_with(dl, "datalength=") {
             .data_length = replace(dl, "datalength=", "")
           }
